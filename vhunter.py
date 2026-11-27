@@ -63,6 +63,80 @@ custom_headers = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_4) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/83.0.4103.97 Safari/537.36",
 }
 
+# Fallback Cloudflare IP ranges, used if the live lists can't be fetched.
+# (Current as of publishing - the live fetch from cloudflare.com/ips-v4 /
+# ips-v6 is always tried first and used when it succeeds.)
+CLOUDFLARE_IPV4_FALLBACK = [
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22",
+    "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18",
+    "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22",
+    "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+    "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+]
+CLOUDFLARE_IPV6_FALLBACK = [
+    "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32",
+    "2405:b500::/32", "2405:8100::/32", "2a06:98c0::/29",
+    "2c0f:f248::/32",
+]
+cloudflare_networks = []  # populated by load_cloudflare_ranges()
+
+
+# Fetches Cloudflare's current published IP ranges, falling back to the
+# bundled list above if the request fails (no internet, blocked, etc.)
+def load_cloudflare_ranges():
+    global cloudflare_networks
+    ranges = []
+    try:
+        for url in ("https://www.cloudflare.com/ips-v4",
+                    "https://www.cloudflare.com/ips-v6"):
+            r = requests.get(url, timeout=5)
+            r.raise_for_status()
+            ranges.extend(line.strip() for line in r.text.splitlines() if line.strip())
+        if not ranges:
+            raise ValueError("empty response")
+    except Exception:
+        ranges = CLOUDFLARE_IPV4_FALLBACK + CLOUDFLARE_IPV6_FALLBACK
+        print("[!] Could not fetch live Cloudflare IP ranges, using bundled fallback list.")
+
+    for cidr in ranges:
+        try:
+            cloudflare_networks.append(ipaddress.ip_network(cidr, strict=False))
+        except ValueError:
+            continue
+
+
+# Checks whether an IP address falls within a known Cloudflare range
+def is_cloudflare_ip(address):
+    try:
+        ip_obj = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    return any(ip_obj in net for net in cloudflare_networks)
+
+
+# Checks HTTP response headers for Cloudflare fingerprints (CF-RAY, Server
+# header, cf-cache-status) as a backup to the IP-range check, since a
+# hostname can sit behind Cloudflare even when scanning a backend/origin
+# IP wouldn't show it, and vice versa.
+def is_cloudflare_headers(hostx):
+    try:
+        resp = requests.get(
+            "http://" + hostx.address,
+            headers=custom_headers,
+            timeout=5,
+            allow_redirects=False,
+            verify=False)
+        server = resp.headers.get("Server", "").lower()
+        if "cloudflare" in server:
+            return True
+        if "cf-ray" in {k.lower() for k in resp.headers.keys()}:
+            return True
+        if "cf-cache-status" in {k.lower() for k in resp.headers.keys()}:
+            return True
+    except Exception:
+        pass
+    return False
+
 
 def initialise():
     global args
@@ -202,6 +276,7 @@ class target:
         self.hname = []
         self.apps = []
         self.ipv6 = False
+        self.cloudflare = False
 
 data_dict = {}
 
@@ -386,10 +461,11 @@ def write_results():
                     "\"\n")  # vhosts.csv Header
                     # Merging the lists prooved Faster than list iterations
                 for item in data_dict:
+                    cf_note = "Cloudflare" if data_dict[item].cloudflare else ""
                     for host in data_dict[item].hname:
                         hostnames = ','.join(data_dict[item].hname)
                         row = "\"" + data_dict[item].address + "\"," + "\"443/tcp\"" + \
-                        "," + "\"" + hostnames + "\",\"\",\"\",\"\"" + "\n"
+                        "," + "\"" + hostnames + "\",\"\",\"\",\"" + cf_note + "\"" + "\n"
                     vhostsf_csv.write(row)
             case "nessus":
                 # Nessus Function  - Generates IP/Hostname pairs in Nessus tool format.
@@ -474,6 +550,15 @@ def main(argc, targets):
         # Reverse DNS Lookup
         reverseiplookup(hostx)
 
+        # Cloudflare Detection - IP range check first, HTTP header check as backup
+        if is_cloudflare_ip(hostx.address):
+            hostx.cloudflare = True
+        elif is_cloudflare_headers(hostx):
+            hostx.cloudflare = True
+
+        if hostx.cloudflare:
+            print("[+] Cloudflare: Target appears to be behind Cloudflare")
+
         if ipv6_enabled==True & hostx.ipv6==True:
             sslGrabber6(hostx,443)
 
@@ -520,6 +605,7 @@ if __name__ == "__main__":
     start_time = time()  # Start Counter
     initialise()  # Input Argument Checks
     display_banner()  # Banner
+    load_cloudflare_ranges()  # Load Cloudflare IP ranges for detection
     targets = read_targets()
     counter = main(sys.argv,targets)  # Main Function
     stats(start_time,counter,targets)
